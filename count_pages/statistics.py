@@ -3,11 +3,12 @@ from __future__ import unicode_literals, division, absolute_import, print_functi
 __license__ = 'GPL v3'
 __copyright__ = '2011, Grant Drake'
 
-import re, os, shutil
+import re, os, shutil, io
 
 from six import text_type as unicode
 
 from calibre import prints
+from calibre.ebooks import DRMError
 from calibre.ebooks.BeautifulSoup import BeautifulSoup
 from calibre.ebooks.chardet import xml_to_unicode
 from calibre.ebooks.oeb.iterator import EbookIterator
@@ -17,6 +18,15 @@ from calibre_plugins.count_pages.nltk_lite.textanalyzer import TextAnalyzer
 
 RE_HTML_BODY = re.compile(u'<body[^>]*>(.*)</body>', re.UNICODE | re.DOTALL | re.IGNORECASE)
 RE_STRIP_MARKUP = re.compile(u'<[^>]+>', re.UNICODE)
+
+# Fallback when the configured chars-per-page value is unusable.
+DEFAULT_CHARS_PER_PAGE = 1500
+
+# Thresholds used by is_readability_supported(). The readability statistics are
+# built on an English syllable counter and an English-trained Punkt model, so
+# they are only meaningful for latin-script, space-separated text.
+MIN_LATIN_WORD_RATIO = 0.5
+MAX_CHARS_PER_WORD = 25
 
 def get_pdf_page_count(book_path):
     '''
@@ -34,8 +44,12 @@ def get_pdf_page_count(book_path):
         page_count = p.page_count()
         print('\tPDF page count using podofo:', page_count)
         return int(page_count)
-    except:
-        print('\tFailed to get count using podofo, trying pdfinfo')
+    except DRMError:
+        # A DRM error is not a malformed-PDF problem; let the caller report it
+        # rather than retrying with pdfinfo and reporting something misleading.
+        raise
+    except Exception as e:
+        print('\tFailed to get count using podofo (%s), trying pdfinfo' % e)
         return get_pdf_page_count_using_pdfinfo(book_path)
 
 def get_pdf_page_count_using_pdfinfo(book_path):
@@ -134,9 +148,7 @@ def _get_page_count_adobe(iterator, book_path):
             if sz is not None:
                 pages += math.ceil(sz / 1024.0)
 
-        zf.close()
-
-    return pages
+    return int(pages)
 
 
 def _get_page_count_calibre(book_path):
@@ -152,9 +164,11 @@ def _get_page_count_calibre(book_path):
         render(book_path, tdir, book_hash=None, serialize_metadata=False,
             extract_annotations=False, virtualize_resources=True, max_workers=0)
         manifest_path = os.path.join(tdir, 'calibre-book-manifest.json')
-        f = open(manifest_path, "r")
-        manifest_json = json.load(f)
-        f.close()
+        # The manifest is UTF-8 regardless of the platform locale, and must be
+        # closed even if json.load() raises. io.open() rather than open() so the
+        # encoding argument also works on Python 2 (calibre 3.x).
+        with io.open(manifest_path, 'r', encoding='utf-8') as f:
+            manifest_json = json.load(f)
         if "spine" not in manifest_json:
             raise ValueError('Could not read spine in manifest json after extracting book: ' + book_path)
         if "files" not in manifest_json:
@@ -258,6 +272,11 @@ def _get_page_count_custom(iterator, custom_chars_per_page):
     This algorithm uses a custom algorithm with a user supplied
     average page character count.
     '''
+    # Defend against a zero or negative value reaching us from the config.
+    if not custom_chars_per_page or custom_chars_per_page < 1:
+        print('\tInvalid chars per page (%r), falling back to %d'
+              % (custom_chars_per_page, DEFAULT_CHARS_PER_PAGE))
+        custom_chars_per_page = DEFAULT_CHARS_PER_PAGE
     count = 0
     for path in iterator.spine:
         with open(path, 'rb') as f:
@@ -319,7 +338,10 @@ def _read_epub_contents(iterator, strip_html=False):
 
 def _get_body_text(raw):
     soup = BeautifulSoup(xml_to_unicode(raw, strip_encoding_pats=True, resolve_entities=True)[0])
-    body_tag = soup.body
+    # Spine items are not always XHTML with a <body> -- SVG-wrapped cover pages
+    # are common, and a missing body used to raise AttributeError here and lose
+    # every statistic for the whole book.
+    body_tag = soup.body if soup.body is not None else soup
     html = ''
     for string in body_tag.strings:
         html += string.strip() + ' '
@@ -359,7 +381,7 @@ def get_cbz_page_count(book_path):
 #    Readability Statistics Functions
 # ---------------------------------------------------------
 
-def get_text_analysis(iterator, book_path, nltk_pickle):
+def get_text_analysis(iterator, book_path, nltk_model):
     '''
     Given an iterator for the epub (if already opened/converted), perform text
     analysis using NLTK to produce a dictionary of analysed statistics for
@@ -376,12 +398,61 @@ def get_text_analysis(iterator, book_path, nltk_pickle):
     text = ''.join(epub_html).strip()
     # TODO: Do not analyse the WHOLE book - just a portion should be sufficient???
 
-    t = TextAnalyzer(nltk_pickle)
+    t = TextAnalyzer(nltk_model)
     text_analysis = t.analyzeText(text)
     return iterator, text_analysis
 
+def _is_german(lang):
+    '''
+    Book languages reach us as ISO 639-2 codes from the OPF ('deu'), but the
+    fallback in the caller is calibre's UI language, which is not necessarily
+    in the same form ('de'). Canonicalise before comparing.
+    '''
+    if not lang:
+        return False
+    try:
+        from calibre.utils.localization import canonicalize_lang
+        return canonicalize_lang(lang) == 'deu'
+    except Exception:
+        return str(lang).lower().replace('-', '_').split('_')[0] in ('de', 'deu', 'ger')
+
+
+def is_readability_supported(text_analysis, lang=None):
+    '''
+    Decide whether the Flesch/Gunning-Fog scores computed from this analysis
+    mean anything for this book.
+
+    The syllable counter (nltk_lite/syllables_en.py) only recognises ASCII
+    vowels and the sentence model is trained on English, so:
+      - cyrillic/greek/arabic/hebrew text yields syllableCount == 0, which
+        turns Flesch Reading Ease into ~200 (valid range is 0-100) and the
+        Flesch-Kincaid grade strongly negative;
+      - CJK and Thai have no word spacing, so the whole paragraph becomes one
+        "word" and one "sentence", and every score degenerates.
+    Returning False keeps such books out of the custom columns rather than
+    silently storing a plausible-looking but meaningless number.
+    '''
+    word_count = text_analysis.get('wordCount', 0)
+    sentence_count = text_analysis.get('sentenceCount', 0)
+    if not word_count or not sentence_count:
+        return False, 'no words or sentences were found'
+    chars_per_word = text_analysis.get('charCount', 0) / word_count
+    if chars_per_word > MAX_CHARS_PER_WORD:
+        return False, ('text has no detectable word boundaries (%.0f chars per '
+                       '"word") - scripts such as Chinese, Japanese and Thai are '
+                       'not supported' % chars_per_word)
+    latin_ratio = text_analysis.get('latinWordCount', 0) / word_count
+    if latin_ratio < MIN_LATIN_WORD_RATIO:
+        return False, ('only %.0f%% of words are latin-script - the English '
+                       'syllable model cannot score this language'
+                       % (latin_ratio * 100))
+    if not text_analysis.get('syllableCount'):
+        return False, 'no syllables could be counted for this language'
+    return True, None
+
+
 def get_flesch_reading_ease(text_analysis, lang=None):
-    if lang and lang == 'deu':
+    if _is_german(lang):
         print('\tFlesch Reading Ease: language=%s' % lang)
         score = 180 - text_analysis['averageWordsPerSentence'] - (58.5 * (text_analysis['syllableCount']/ text_analysis['wordCount'])) 
     else:
@@ -403,9 +474,11 @@ def get_gunning_fog_index(text_analysis):
 # calibre-debug -e statistics.py
 if __name__ == '__main__':
     def test_ntlk(book_path):
-        pickle_path = os.path.join(os.getcwd(), 'nltk_lite/english.pickle')
-        p = open(pickle_path,'rb').read()
+        model_path = os.path.join(os.getcwd(), 'nltk_lite/english.json')
+        with open(model_path, 'rb') as f:
+            p = f.read()
         it, ta = get_text_analysis(None, book_path, p)
+        print('readability supported:', is_readability_supported(ta))
         get_flesch_reading_ease(ta)
         get_flesch_kincaid_grade_level(ta)
         get_gunning_fog_index(ta)

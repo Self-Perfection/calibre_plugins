@@ -5,6 +5,11 @@ __copyright__ = '2011, Grant Drake'
 
 import socket, re, random
 
+try:
+    from urllib.parse import quote
+except ImportError:  # Python 2 (calibre 3.x)
+    from urllib import quote
+
 from six import text_type as unicode
 
 from lxml.html import fromstring, tostring
@@ -25,6 +30,28 @@ def parse_html(raw):
     return parse(raw, maybe_xhtml=False, sanitize_names=True, return_root=False,keep_doctype=False)
 
 
+def sanitise_identifier(identifier):
+    '''
+    Book identifiers come from library metadata, which may have been imported
+    from an untrusted OPF or fetched by a metadata source, and they get
+    interpolated straight into a download URL. Percent-encode them so that a
+    value containing '?', '#' or whitespace cannot alter the request, and
+    reject anything that tries to climb out of its path segment.
+
+    '/' is left unencoded on purpose: some sources legitimately use multi
+    segment identifiers (babelio ids look like 'Orwell-1984/12345').
+    '''
+    if identifier is None:
+        return None
+    identifier = unicode(identifier).strip()
+    if not identifier:
+        return None
+    encoded = quote(identifier.encode('utf-8'), safe='/')
+    if encoded.startswith('/') or '..' in encoded.split('/'):
+        return None
+    return encoded
+
+
 class DownloadPagesWorker():
     '''
     Get page count from book book page
@@ -32,20 +59,36 @@ class DownloadPagesWorker():
     def __init__(self, sources, timeout=20):
         self.timeout = timeout
         self.page_count = None
+        self.source_name = None
+        self.url = None
         self.sources = sources
         self.run()
 
     def run(self):
         for source_name, source_id in self.sources:
+            # Reset per source: self.url is reported in error messages, and a
+            # stale value from a previous source would misattribute the failure.
+            self.url = None
             try:
                 print('DownloadPagesWorker::run - source_id=%s, source_name=%s' % (source_id, source_name))
                 self.identifier_regex = PAGE_DOWNLOADS[source_name].get('identifier_regex', None)
                 if self.identifier_regex is not None:
                     print('DownloadPagesWorker::run - identifier_regex=%s' % (self.identifier_regex,))
-                    source_id = re.search(self.identifier_regex, source_id).groups(0)[0]
+                    match = re.search(self.identifier_regex, unicode(source_id))
+                    if match is None:
+                        print('DownloadPagesWorker::run - identifier %r does not match %r for %s, skipping source'
+                              % (source_id, self.identifier_regex, source_name))
+                        continue
+                    source_id = match.group(1)
                     print('DownloadPagesWorker::run - after identifier_regex - source_id=%s,' % (source_id,))
 
-                self.url = PAGE_DOWNLOADS[source_name]['URL'] % source_id
+                safe_id = sanitise_identifier(source_id)
+                if safe_id is None:
+                    print('DownloadPagesWorker::run - unusable identifier %r for %s, skipping source'
+                          % (source_id, source_name))
+                    continue
+
+                self.url = PAGE_DOWNLOADS[source_name]['URL'] % safe_id
                 self.pages_xpath = PAGE_DOWNLOADS[source_name]['pages_xpath']
                 self.pages_regex = PAGE_DOWNLOADS[source_name].get('pages_regex')
                 print('DownloadPagesWorker::run - PAGE_DOWNLOADS[source_name]=%s' % (PAGE_DOWNLOADS[source_name], ))
@@ -54,9 +97,12 @@ class DownloadPagesWorker():
                 if self.page_count:
                     self.source_name = source_name
                     break
-            except:
-                print('get_details failed for url: %r'%self.url)
-                raise
+            except Exception as e:
+                # Carry on to the next configured source rather than aborting the
+                # whole lookup -- otherwise the 'try each source' option stops at
+                # the first site that errors.
+                print('get_details failed for source %s (url: %r): %s' % (source_name, self.url, e))
+                continue
 
     @property
     def user_agent(self):

@@ -11,12 +11,14 @@ try:
     from qt.core import (Qt, QWidget, QGridLayout, QLabel, QPushButton, QUrl,
                           QGroupBox, QComboBox, QVBoxLayout, QCheckBox,
                           QLineEdit, QTabWidget, QAbstractItemView,
-                          QTableWidget, QHBoxLayout, QSize, QToolButton)
+                          QTableWidget, QHBoxLayout, QSize, QToolButton,
+                          QIntValidator)
 except ImportError:
     from PyQt5.Qt import (Qt, QWidget, QGridLayout, QLabel, QPushButton, QUrl,
                           QGroupBox, QComboBox, QVBoxLayout, QCheckBox,
                           QLineEdit, QTabWidget,QAbstractItemView,
-                          QTableWidget, QHBoxLayout, QSize, QToolButton)
+                          QTableWidget, QHBoxLayout, QSize, QToolButton,
+                          QIntValidator)
 
 from calibre.gui2 import open_url, dynamic, info_dialog
 from calibre.utils.config import JSONConfig
@@ -192,6 +194,28 @@ PLUGIN_ICONS = [
                 'images/cbdb.png',
                 ]
 
+# Bounds for the numeric settings below. Both are read back as plain ints and
+# used as a divisor / a slice size, so zero and negative values must never
+# reach the rest of the plugin: batch size 0 makes _split_jobs() loop forever,
+# and chars per page 0 is a division by zero.
+MIN_BATCH_SIZE = 1
+MAX_BATCH_SIZE = 10000
+MIN_CHARS_PER_PAGE = 1
+MAX_CHARS_PER_PAGE = 100000
+
+
+def to_bounded_int(value, default, minimum, maximum):
+    '''
+    Parse a line edit's text into an int, falling back to default for anything
+    unparseable and clamping the result to [minimum, maximum].
+    '''
+    try:
+        result = int(unicode(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, result))
+
+
 KEY_SCHEMA_VERSION = 'SchemaVersion'
 DEFAULT_SCHEMA_VERSION = 1.61
 
@@ -298,19 +322,18 @@ class ConfigWidget(QWidget):
         new_prefs[KEY_DOWNLOAD_SOURCES] = self.get_source_list()
         new_prefs[KEY_ASK_FOR_CONFIRMATION] = self.other_tab.ask_for_confirmation_checkbox.isChecked()
         new_prefs[KEY_USE_ICU_WORDCOUNT] = self.statistics_tab.icu_wordcount_checkbox.isChecked()
-        batch_size = unicode(self.other_tab.batch_size_ledit.text()).strip()
-        if not batch_size:
-            batch_size = '50'
-        new_prefs[KEY_BATCH_SIZE] = int(batch_size)
+        new_prefs[KEY_BATCH_SIZE] = to_bounded_int(self.other_tab.batch_size_ledit.text(),
+                                                   DEFAULT_STORE_VALUES[KEY_BATCH_SIZE],
+                                                   MIN_BATCH_SIZE, MAX_BATCH_SIZE)
         plugin_prefs[STORE_NAME] = new_prefs
 
         db = self.plugin_action.gui.current_db
         library_config = get_library_config(db)
         library_config[KEY_PAGES_ALGORITHM] = self.statistics_tab.page_algorithm_combo.currentIndex()
-        custom_chars = unicode(self.statistics_tab.page_custom_char_ledit.text()).strip()
-        if not custom_chars:
-            custom_chars = '1500'
-        library_config[KEY_CUSTOM_CHARS_PER_PAGE] = int(custom_chars)
+        library_config[KEY_CUSTOM_CHARS_PER_PAGE] = to_bounded_int(
+                                    self.statistics_tab.page_custom_char_ledit.text(),
+                                    DEFAULT_LIBRARY_VALUES[KEY_CUSTOM_CHARS_PER_PAGE],
+                                    MIN_CHARS_PER_PAGE, MAX_CHARS_PER_PAGE)
         library_config[KEY_PAGES_CUSTOM_COLUMN] = self.statistics_tab.page_column_combo.get_selected_column()
         library_config[KEY_WORDS_CUSTOM_COLUMN] = self.statistics_tab.word_column_combo.get_selected_column()
         library_config[KEY_FLESCH_READING_CUSTOM_COLUMN] = self.statistics_tab.flesch_reading_column_combo.get_selected_column()
@@ -445,6 +468,7 @@ class OtherTab(QWidget):
                     'the plugin will process the books in batches per calibre job.')
         self.batch_size_label.setToolTip(toolTip)
         self.batch_size_ledit = QLineEdit(str(batch_size), self)
+        self.batch_size_ledit.setValidator(QIntValidator(MIN_BATCH_SIZE, MAX_BATCH_SIZE, self))
         self.batch_size_ledit.setToolTip(toolTip)
         self.batch_size_label.setBuddy(self.batch_size_ledit)
         other_group_box_layout.addWidget(self.batch_size_label, 1, 0, 1, 1)
@@ -665,6 +689,8 @@ class StatisticsTab(QWidget):
         toolTip = _('If using the Custom algorithm, specify how many characters per page including spaces.')
         self.page_custom_char_label.setToolTip(toolTip)
         self.page_custom_char_ledit = QLineEdit(str(custom_chars_per_page), self)
+        self.page_custom_char_ledit.setValidator(
+                        QIntValidator(MIN_CHARS_PER_PAGE, MAX_CHARS_PER_PAGE, self))
         self.page_custom_char_ledit.setToolTip(toolTip)
         self.page_custom_char_label.setBuddy(self.page_custom_char_ledit)
         page_group_box_layout.addWidget(self.page_custom_char_label, 2, 0, 1, 1)

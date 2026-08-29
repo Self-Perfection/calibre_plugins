@@ -70,6 +70,15 @@ greyish 2
 unostentatious 5
 """
 
+# Overrides from specialSyllables_en above -- a fixed, small table.
+fallback_overrides = {}
+
+# Runtime memo of computed counts. This is a module global living for the whole
+# life of the worker process and keyed by words taken straight out of the book,
+# so it must be bounded: a book with millions of distinct tokens (or one in a
+# script the word tokenizer cannot split, where a whole paragraph becomes a
+# single "word") would otherwise grow it without limit.
+MAX_CACHE_ENTRIES = 50000
 fallback_cache = {}
 
 fallback_subsyl = ["cial", "tia", "cius", "cious", "gui", "ion", "iou",
@@ -101,7 +110,7 @@ for line in specialSyllables_en.splitlines():
     if line:
         toks = line.split()
         assert len(toks) == 2
-        fallback_cache[_normalize_word(toks[0])] = int(toks[1])
+        fallback_overrides[_normalize_word(toks[0])] = int(toks[1])
 
 def count(word):
     word = _normalize_word(word)
@@ -109,9 +118,14 @@ def count(word):
     if not word:
         return 0
 
-    # Check for a cached syllable count
-    count = fallback_cache.get(word, -1)
-    if count > 0:
+    # Check the override table, then the memo. Note the memo is consulted with
+    # a sentinel: counts of zero or less are legitimate results of the rules
+    # below, and testing "> 0" would silently recompute them every time.
+    count = fallback_overrides.get(word)
+    if count is not None:
+        return count
+    count = fallback_cache.get(word)
+    if count is not None:
         return count
 
     # Remove final silent 'e'
@@ -135,7 +149,11 @@ def count(word):
         if r.search(word):
             count -= 1
 
-    # Cache the syllable count
+    # Cache the syllable count, discarding the memo wholesale if it has grown
+    # too large. The counts are pure functions of the word, so dropping them
+    # costs time on a rebuild but can never change a result.
+    if len(fallback_cache) >= MAX_CACHE_ENTRIES:
+        fallback_cache.clear()
     fallback_cache[word] = count
 
     return count

@@ -47,7 +47,7 @@ class CountPagesAction(InterfaceAction):
         set_plugin_icon_resources(self.name, icon_resources)
 
         self.rebuild_menus()
-        self.nltk_pickle = self._get_nltk_resource()
+        self.nltk_model = self._get_nltk_resource()
 
         # Assign our menu to this action and an icon
         self.qaction.setMenu(self.menu)
@@ -119,12 +119,13 @@ class CountPagesAction(InterfaceAction):
         self._count_pages_on_selected(mode, download_source=download_source)
 
     def _get_nltk_resource(self):
-        # Retrieve the english pickle file. Can't do it from within the nltk code
+        # Retrieve the english Punkt model. Can't do it from within the nltk code
         # because of our funky situation of executing a plugin from a zip file.
         # So we retrieve it here and pass it through when executing jobs.
-        ENGLISH_PICKLE_FILE = 'nltk_lite/english.pickle'
-        pickle_data = self.load_resources([ENGLISH_PICKLE_FILE])[ENGLISH_PICKLE_FILE]
-        return pickle_data
+        # This is plain JSON rather than a pickle: the model used to be loaded
+        # with pickle.loads(), which executes whatever the file tells it to.
+        ENGLISH_MODEL_FILE = 'nltk_lite/english.json'
+        return self.load_resources([ENGLISH_MODEL_FILE])[ENGLISH_MODEL_FILE]
 
     def _count_pages_on_selected(self, mode, download_source=None):
         if not self.is_library_selected:
@@ -256,7 +257,12 @@ class CountPagesAction(InterfaceAction):
         batch_size = c.get(cfg.KEY_BATCH_SIZE, cfg.DEFAULT_STORE_VALUES[cfg.KEY_BATCH_SIZE])
         batches = self._split_jobs([b[0] for b in books_to_scan], batch_size)
         db = self.gui.current_db
-        
+
+        # Shared across every batch of this run, so the calling plugin's callback
+        # fires once with the combined results rather than once per batch.
+        run_state = {'remaining': len(batches), 'results': {},
+                     'callback': self.plugin_callback}
+
         for i, batch_ids in enumerate(batches):
             batch_tdir = PersistentTemporaryDirectory('_count_pages_batch_{0}'.format(i), prefix='')
             try:
@@ -266,11 +272,20 @@ class CountPagesAction(InterfaceAction):
                 # Create and queue the job
                 self._create_batch_job(batch_books, batch_tdir, statistics_cols_map, 
                                       pages_algorithm, custom_chars_per_page, icu_wordcount,
-                                      page_count_mode, download_source, i + 1, len(batches))
+                                      page_count_mode, download_source, i + 1, len(batches),
+                                      run_state)
             except Exception as e:
                 print("Error processing batch {0}: {1}".format(i, e))
                 remove_dir(batch_tdir)
+                # No completion callback will arrive for a batch that never ran.
+                run_state['remaining'] -= 1
         
+        # If every batch failed to queue, no job completion will ever arrive to
+        # release the callback, so settle it here instead.
+        if run_state['remaining'] <= 0 and run_state['callback']:
+            call_plugin_callback(run_state['callback'], self.gui,
+                                 plugin_results=run_state['results'])
+
         self.gui.status_bar.show_message(_('Counting statistics in %d books') % len(books_to_scan))
         self.plugin_callback = None
 
@@ -294,12 +309,13 @@ class CountPagesAction(InterfaceAction):
 
     def _create_batch_job(self, batch_books, batch_tdir, statistics_cols_map, 
                          pages_algorithm, custom_chars_per_page, icu_wordcount,
-                         page_count_mode, download_source, batch_num, total_batches):
+                         page_count_mode, download_source, batch_num, total_batches,
+                         run_state=None):
         '''Create and queue a batch job with the appropriate parameters'''
         func = 'arbitrary_n'
         cpus = self.gui.job_manager.server.pool_size
         args = ['calibre_plugins.count_pages.jobs', 'do_count_statistics',
-                (batch_books, pages_algorithm, self.nltk_pickle, custom_chars_per_page,
+                (batch_books, pages_algorithm, self.nltk_model, custom_chars_per_page,
                 icu_wordcount, page_count_mode, download_source, cpus)]
         
         desc = _('Count Page/Word Statistics') + (' (%d of %d)' % (batch_num, total_batches))
@@ -312,11 +328,19 @@ class CountPagesAction(InterfaceAction):
         job.statistics_cols_map = statistics_cols_map
         job.page_count_mode = page_count_mode
         job.download_source = download_source
-        job.plugin_callback = self.plugin_callback
+        job.run_state = run_state
 
     def _split_jobs(self, ids, batch_size):
         ans = []
         ids = list(ids)
+        # A batch size of zero (or less) never consumes anything from ids and so
+        # would spin here forever, in the GUI thread, growing ans without bound.
+        try:
+            batch_size = int(batch_size)
+        except (TypeError, ValueError):
+            batch_size = cfg.DEFAULT_STORE_VALUES[cfg.KEY_BATCH_SIZE]
+        if batch_size < 1:
+            batch_size = cfg.DEFAULT_STORE_VALUES[cfg.KEY_BATCH_SIZE]
         while ids:
             jids = ids[:batch_size]
             ans.append(jids)
@@ -327,11 +351,27 @@ class CountPagesAction(InterfaceAction):
         # Clean up the batch temp directory
         if job.tdir:
             remove_dir(job.tdir)
-        
+
+        # Account for this batch before anything that can return early, so a
+        # failed batch cannot strand the calling plugin's callback forever.
+        run_state = getattr(job, 'run_state', None)
+        book_statistics_map = {} if job.failed else job.result
+        if run_state is not None:
+            run_state['remaining'] -= 1
+            if book_statistics_map:
+                run_state['results'].update(book_statistics_map)
+        try:
+            self._report_statistics_batch(job, book_statistics_map)
+        finally:
+            if run_state is not None and run_state['remaining'] <= 0 and run_state['callback']:
+                print("_get_statistics_completed: all batches done, invoking callback:", run_state['callback'])
+                call_plugin_callback(run_state['callback'], self.gui,
+                                     plugin_results=run_state['results'])
+
+    def _report_statistics_batch(self, job, book_statistics_map):
         if job.failed:
             return self.gui.job_exception(job, dialog_title=_('Failed to count statistics'))
         self.gui.status_bar.show_message(_('Counting statistics batch completed'), 3000)
-        book_statistics_map = job.result
 
         if len(book_statistics_map) == 0:
             # Must have been some sort of error in processing this book
@@ -353,10 +393,6 @@ class CountPagesAction(InterfaceAction):
                         show_copy_button=False)
             else:
                 self._update_database_columns(payload)
-
-        if job.plugin_callback:
-            print("_get_statistics_completed: have callback:", job.plugin_callback)
-            call_plugin_callback(job.plugin_callback, self.gui, plugin_results=book_statistics_map)
 
     def _update_database_columns(self, payload):
         (statistics_cols_map, book_statistics_map) = payload

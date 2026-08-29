@@ -25,6 +25,7 @@ described in Kiss & Strunk (2006)::
 
 import re
 import math
+import json
 
 from calibre_plugins.count_pages.nltk_lite.compat import defaultdict
 from calibre_plugins.count_pages.nltk_lite.probability import FreqDist
@@ -423,8 +424,11 @@ class _PunktBaseClass(object):
     """
     
     def __init__(self, lang_vars=PunktLanguageVars(), token_cls=PunktToken,
-            params=PunktParameters()):
-        self._params = params
+            params=None):
+        # NB: params must default to None rather than to a PunktParameters()
+        # instance -- a mutable default is evaluated once at def time, which
+        # would make every tokenizer share (and mutate) the same parameters.
+        self._params = PunktParameters() if params is None else params
         self._lang_vars = lang_vars
         self._Token = token_cls
         """The collection of parameters that determines the behavior
@@ -1459,3 +1463,37 @@ def main(text, tok_cls=PunktSentenceTokenizer, train_cls=PunktTrainer):
 if __name__ == '__main__':
     import sys
     main(sys.stdin.read())
+
+
+######################################################################
+#{ Loading a pre-trained model without pickle
+######################################################################
+
+def params_from_dict(data):
+    """
+    Rebuild a L{PunktParameters} from the plain dict produced by
+    C{.build/punkt_pickle_to_json.py}. Used instead of unpickling a
+    trained model, so that loading the shipped English model cannot
+    execute arbitrary code (CWE-502).
+    """
+    params = PunktParameters()
+    params.abbrev_types = set(data.get('abbrev_types', ()))
+    params.collocations = set(tuple(c) for c in data.get('collocations', ()))
+    params.sent_starters = set(data.get('sent_starters', ()))
+    ortho_context = defaultdict(int)
+    for typ, flag in data.get('ortho_context', {}).items():
+        ortho_context[typ] = int(flag)
+    params.ortho_context = ortho_context
+    return params
+
+
+def tokenizer_from_json(raw):
+    """
+    Build a L{PunktSentenceTokenizer} from the JSON model bytes/str shipped
+    in the plugin zip (nltk_lite/english.json).
+    """
+    if isinstance(raw, bytes):
+        raw = raw.decode('utf-8')
+    tokenizer = PunktSentenceTokenizer()
+    tokenizer._params = params_from_dict(json.loads(raw))
+    return tokenizer

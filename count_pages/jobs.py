@@ -16,7 +16,8 @@ from calibre_plugins.count_pages.download import DownloadPagesWorker
 from calibre_plugins.count_pages.statistics import (get_page_count, get_pdf_page_count,
                                     get_word_count, get_text_analysis, get_gunning_fog_index,
                                     get_flesch_reading_ease, get_flesch_kincaid_grade_level,
-                                    get_cbr_page_count, get_cbz_page_count)
+                                    get_cbr_page_count, get_cbz_page_count,
+                                    is_readability_supported)
 
 
 def call_plugin_callback(plugin_callback, parent, plugin_results=None):
@@ -47,10 +48,23 @@ def call_plugin_callback(plugin_callback, parent, plugin_results=None):
     '''
     print("call_plugin_callback: have callback:", plugin_callback)
     from calibre.customize.ui import find_plugin
+    func_name = plugin_callback.get('func_name')
+    # The callback target is resolved by name with getattr(). Refuse private and
+    # dunder names so a malformed or hostile callback definition cannot reach
+    # into the plugin object's internals, and check we ended up with something
+    # callable before invoking it.
+    # hasattr rather than isinstance(func_name, str): under Python 2 a caller
+    # using unicode_literals passes a unicode, which is not a str.
+    if not func_name or not hasattr(func_name, 'startswith') or func_name.startswith('_'):
+        print("call_plugin_callback: refusing callback to non-public name:", func_name)
+        return
     plugin = find_plugin (plugin_callback['plugin_name'])
     if plugin is not None:
         print("call_plugin_callback: have plugin for callback:", plugin)
-        callback_func = getattr(plugin.load_actual_plugin(parent), plugin_callback['func_name'])
+        callback_func = getattr(plugin.load_actual_plugin(parent), func_name, None)
+        if not callable(callback_func):
+            print("call_plugin_callback: no callable '%s' on plugin" % func_name)
+            return
         args = plugin_callback['args'] if 'args'  in plugin_callback else []
         kwargs = plugin_callback['kwargs'] if 'kwargs' in plugin_callback else {}
         if 'plugin_results' in kwargs and plugin_results:
@@ -59,18 +73,22 @@ def call_plugin_callback(plugin_callback, parent, plugin_results=None):
         callback_func(*args, **kwargs)
 
 def do_count_statistics(books_to_scan, pages_algorithm,
-                        nltk_pickle, custom_chars_per_page, icu_wordcount,
-                        page_count_mode, download_sources, cpus, notification=lambda x, y:x):
+                        nltk_model, custom_chars_per_page, icu_wordcount,
+                        page_count_mode, download_source, cpus, notification=lambda x, y:x):
     '''
     Master job, to launch child jobs to count pages in this list of books
+
+    download_source is the single source chosen from the menu, if any. It is
+    kept for signature compatibility; the per-book source list resolved in
+    dialogs.py is what actually gets used, and is carried in books_to_scan.
     '''
     server = Server(pool_size=cpus)
 
     # Queue all the jobs
-    for book_id, title, book_path, download_sources, statistics_to_run in books_to_scan:
+    for book_id, title, book_path, book_download_sources, statistics_to_run in books_to_scan:
         args = ['calibre_plugins.count_pages.jobs', 'do_statistics_for_book',
-                (book_path, pages_algorithm, page_count_mode, download_sources, 
-                 statistics_to_run, nltk_pickle, custom_chars_per_page, icu_wordcount)]
+                (book_path, pages_algorithm, page_count_mode, book_download_sources, 
+                 statistics_to_run, nltk_model, custom_chars_per_page, icu_wordcount)]
 #         print("do_count_statistics - args=", args)
         print("do_count_statistics - book_path=%s, pages_algorithm=%s, page_count_mode=%s, statistics_to_run=%s, custom_chars_per_page=%s, icu_wordcount=%s"
               % (book_path, pages_algorithm, page_count_mode, 
@@ -79,7 +97,7 @@ def do_count_statistics(books_to_scan, pages_algorithm,
         job._book_id = book_id
         job._title = title
         job._pages_algorithm = pages_algorithm
-        job._download_sources = download_sources
+        job._download_sources = book_download_sources
         job._page_count_mode = page_count_mode
         job._statistics_to_run = statistics_to_run
         server.add_job(job)
@@ -151,7 +169,7 @@ def do_count_statistics(books_to_scan, pages_algorithm,
 
 def do_statistics_for_book(book_path, pages_algorithm, page_count_mode, 
                            download_sources, statistics_to_run,
-                           nltk_pickle, custom_chars_per_page, icu_wordcount):
+                           nltk_model, custom_chars_per_page, icu_wordcount):
     '''
     Child job, to count statistics in this specific book
     '''
@@ -208,7 +226,7 @@ def do_statistics_for_book(book_path, pages_algorithm, page_count_mode,
                         # The remaining stats are all reading level based
                         # As an optimisation, we will run the text analysis once and
                         # then add the relevant results
-                        iterator, text_analysis = get_text_analysis(iterator, book_path, nltk_pickle)
+                        iterator, text_analysis = get_text_analysis(iterator, book_path, nltk_model)
                         if text_analysis['wordCount'] == 0:
                             # Something dodgy about the conversion - no point in calculating remaining stats
                             print('ERROR: No words found in this book (conversion error?) - readability statistics will not be calculated')
@@ -217,6 +235,12 @@ def do_statistics_for_book(book_path, pages_algorithm, page_count_mode,
                         lang = iterator.opf.language
                         lang = get_lang() if not lang else lang
                         print('For this book, using language=%s' % lang)
+                        # The readability formulas are English-model based. Do not
+                        # store a score we know to be meaningless for this text.
+                        supported, reason = is_readability_supported(text_analysis, lang)
+                        if not supported:
+                            print('Skipping readability statistics for language=%s: %s' % (lang, reason))
+                            return results
                         if cfg.STATISTIC_FLESCH_READING in statistics_to_run:
                             results[cfg.STATISTIC_FLESCH_READING] = get_flesch_reading_ease(text_analysis, lang)
                         if cfg.STATISTIC_FLESCH_GRADE in statistics_to_run:
@@ -235,7 +259,10 @@ def do_statistics_for_book(book_path, pages_algorithm, page_count_mode,
     except DRMError:
         print('\tCannot read pages due to DRM Encryption')
         return results
-    except:
+    except Exception:
+        # Deliberately broad: one unreadable book must not abort the batch.
+        # Bare 'except' would also swallow KeyboardInterrupt/SystemExit and
+        # stop calibre being able to cancel the job.
         traceback.print_exc()
         return results
 

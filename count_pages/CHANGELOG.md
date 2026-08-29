@@ -1,5 +1,49 @@
 # Count Pages Change Log
 
+## [1.16.0] - 2026-08-29
+Local fork. Not submitted upstream.
+### Security
+- The English Punkt sentence model is now loaded from `nltk_lite/english.json` instead of
+  `nltk_lite/english.pickle`. Analysing a book no longer runs `pickle.loads()`, so a tampered
+  model file in a repackaged plugin zip can no longer execute code (CWE-502). The parameters are
+  byte-for-byte the same; `.build/punkt_pickle_to_json.py` regenerates the JSON from a pickle.
+- Book identifiers are percent-encoded before being interpolated into a download URL, and
+  identifiers containing `..` path segments are rejected. Previously a value from imported
+  metadata could inject a query string, a fragment or a traversal into the request path.
+- Sentence segmentation no longer degrades to quadratic time on long runs of non-whitespace
+  characters. A crafted (or merely space-less) text node could previously pin a CPU for hours;
+  runs are now broken at 250 characters (64k-character run: 65.2s -> 0.024s).
+- The syllable memo in `nltk_lite/syllables_en.py` is bounded. It is keyed by words taken
+  straight from the book and previously grew without limit for the life of the worker process.
+- `call_plugin_callback()` refuses private/dunder callback names and verifies the resolved
+  attribute is callable before invoking it.
+### Fixed
+- Readability statistics are no longer stored for languages the English model cannot score.
+  Cyrillic/Greek/Arabic text yielded a syllable count of zero, which produced a Flesch Reading
+  Ease around 200 (valid range is 0-100) and a strongly negative Flesch-Kincaid grade; CJK and
+  Thai have no word spacing, so an entire paragraph counted as one word and one sentence.
+- A batch size of 0 made `_split_jobs()` loop forever in the GUI thread; a chars-per-page of 0
+  raised ZeroDivisionError. Both fields now have validators and are clamped when read back, and
+  a non-numeric value no longer raises out of `save_settings()`.
+- Downloading a page count no longer aborts the whole lookup when one source fails, so the
+  "try each source" option actually tries each source. An identifier that does not match a
+  source's `identifier_regex` is skipped instead of raising AttributeError, and failures are
+  reported against the right URL rather than a stale one.
+- Words are no longer double-counted from runs of whitespace and punctuation, which inflated
+  the word and character counts feeding the readability scores.
+- A spine item without a `<body>` element (SVG cover pages) no longer loses every statistic
+  for the book.
+- `calibre-book-manifest.json` is read as UTF-8 and closed even if parsing fails.
+- The German Flesch variant is now selected via `canonicalize_lang()`, so it also applies when
+  the language comes from calibre's UI locale rather than the book's OPF.
+- A DRM error while reading a PDF is reported as such instead of being retried with pdfinfo.
+- The calling-plugin callback fires once per run with the combined results, instead of once per
+  batch with partial results, and is no longer stranded by a failed batch.
+### Changed
+- `countComplexWords()` no longer rescans every sentence for every candidate word.
+- Bare `except:` clauses in the job and PDF paths narrowed to `except Exception:` so that
+  cancelling a job is not swallowed.
+
 ## [1.15.2] - 2026-04-26
 ### Fixed
 - Support calibre 3.48 with fix for format strings not supported in older versions.
