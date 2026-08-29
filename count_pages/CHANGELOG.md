@@ -1,5 +1,22 @@
 # Count Pages Change Log
 
+## [1.16.1] - 2026-08-29
+### Fixed
+- Batching was broken in 1.16.0 and no statistics were written. The per-run batch state
+  introduced in 1.16.0 was attached to the job as `job.run_state`, but `run_state` is a
+  read-only property on calibre's `BaseJob` (WAITING/RUNNING/FINISHED). Assigning it raised,
+  which made _queue_job() delete the batch temp directory out from under the job that had
+  already been queued, and reading it back in _get_statistics_completed() returned an int,
+  raising "TypeError: 'int' object is not subscriptable". The attribute is now namespaced as
+  `job.count_pages_run_state` and is type-checked when read back.
+- _queue_job() no longer removes a batch's temp directory when the failure happened after the
+  job was queued -- the worker still needs the copied books, and the completion handler
+  removes the directory itself.
+### Added
+- .build/tests/ with a regression test for the batch/job plumbing, plus a stub harness that
+  makes the plugin's GUI modules importable outside calibre. Run with
+  `python3 .build/tests/test_action_jobs.py`. Verified to fail if the collision is reintroduced.
+
 ## [1.16.0] - 2026-08-29
 Local fork. Not submitted upstream.
 ### Changed

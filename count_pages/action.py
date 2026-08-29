@@ -3,7 +3,7 @@ from __future__ import unicode_literals, division, absolute_import, print_functi
 __license__   = 'GPL v3'
 __copyright__ = '2011, Grant Drake'
 
-import os
+import os, traceback
 from functools import partial
 try:
     from qt.core import QToolButton, QMenu
@@ -266,20 +266,26 @@ class CountPagesAction(InterfaceAction):
 
         for i, batch_ids in enumerate(batches):
             batch_tdir = PersistentTemporaryDirectory('_count_pages_batch_{0}'.format(i), prefix='')
+            job = None
             try:
                 # Copy only this batch's books to the batch temp directory
                 batch_books = self._copy_batch_files(books_to_scan, batch_ids, batch_tdir, db)
                 
                 # Create and queue the job
-                self._create_batch_job(batch_books, batch_tdir, statistics_cols_map, 
+                job = self._create_batch_job(batch_books, batch_tdir, statistics_cols_map, 
                                       pages_algorithm, custom_chars_per_page, icu_wordcount,
                                       page_count_mode, download_source, i + 1, len(batches),
                                       run_state)
             except Exception as e:
                 print("Error processing batch {0}: {1}".format(i, e))
-                remove_dir(batch_tdir)
-                # No completion callback will arrive for a batch that never ran.
-                run_state['remaining'] -= 1
+                traceback.print_exc()
+                if job is None:
+                    # Only clean up when the job never got queued. Once it is
+                    # running the worker needs the copied books in batch_tdir,
+                    # and _get_statistics_completed() will remove the directory
+                    # and account for the batch.
+                    remove_dir(batch_tdir)
+                    run_state['remaining'] -= 1
         
         # If every batch failed to queue, no job completion will ever arrive to
         # release the callback, so settle it here instead.
@@ -324,12 +330,15 @@ class CountPagesAction(InterfaceAction):
                 self.Dispatcher(self._get_statistics_completed), func, args=args,
                     description=desc)
         
-        # Attach metadata to job
+        # Attach metadata to job. Names here must not collide with calibre's own
+        # BaseJob API -- 'run_state' is a read-only property there (WAITING/
+        # RUNNING/FINISHED), so this attribute is namespaced.
         job.tdir = batch_tdir
         job.statistics_cols_map = statistics_cols_map
         job.page_count_mode = page_count_mode
         job.download_source = download_source
-        job.run_state = run_state
+        job.count_pages_run_state = run_state
+        return job
 
     def _split_jobs(self, ids, batch_size):
         ans = []
@@ -350,12 +359,17 @@ class CountPagesAction(InterfaceAction):
 
     def _get_statistics_completed(self, job):
         # Clean up the batch temp directory
-        if job.tdir:
-            remove_dir(job.tdir)
+        tdir = getattr(job, 'tdir', None)
+        if tdir:
+            remove_dir(tdir)
 
         # Account for this batch before anything that can return early, so a
         # failed batch cannot strand the calling plugin's callback forever.
-        run_state = getattr(job, 'run_state', None)
+        # isinstance guards against picking up an unrelated attribute of the
+        # same name from calibre's job class.
+        run_state = getattr(job, 'count_pages_run_state', None)
+        if not isinstance(run_state, dict):
+            run_state = None
         book_statistics_map = {} if job.failed else job.result
         if run_state is not None:
             run_state['remaining'] -= 1

@@ -27,7 +27,7 @@ class ActionCountPages(InterfaceActionBase):
                                'and non-English language fixes. Not updated from upstream.')
     supported_platforms     = ['windows', 'osx', 'linux']
     author                  = 'Grant Drake (locally forked)'
-    version                 = (1, 16, 0)
+    version                 = (1, 16, 1)
     minimum_calibre_version = (3, 48, 0)
 
     #: This field defines the GUI plugin class that contains all the code
