@@ -36,7 +36,14 @@ rm -f common_*.py
 trap - EXIT
 rm -rf __pycache__ nltk_lite/__pycache__
 
-ZIP="$PLUGIN_DIR/Count Pages.zip"
+# Derive the zip name the same way common/build.py does, from the plugin name
+# in __init__.py -- it is not a fixed string (this fork renames the plugin).
+ZIP_NAME="$(python3 -c "import re,io; print(re.findall(r\"\\s+name\\s*=\\s*'([^']*)'\", io.open('__init__.py', encoding='utf-8').read())[0] + '.zip')")"
+ZIP="$PLUGIN_DIR/$ZIP_NAME"
+if [ ! -f "$ZIP" ]; then
+    echo "ERROR: expected $ZIP to have been built" >&2
+    exit 1
+fi
 echo "Built: $ZIP"
 
 if [ "${1:-}" = "--install" ]; then

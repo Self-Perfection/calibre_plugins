@@ -33,8 +33,9 @@ class CountPagesAction(InterfaceAction):
 
     name = 'Count Pages'
     # Create our top-level menu/toolbar action (text, icon_path, tooltip, keyboard shortcut)
-    action_spec = (_('Count Pages'), None, _('Count the number of pages and/or words in a book\n'
-                                          'to store in custom column(s)'), ())
+    action_spec = (_('Count Pages (fork)'), None, _('Count the number of pages and/or words in a book\n'
+                                          'to store in custom column(s)\n'
+                                          'Local fork - not updated from upstream'), ())
     popup_type = QToolButton.MenuButtonPopup
     action_type = 'current'
     dont_add_to = frozenset(['context-menu-device'])

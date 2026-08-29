@@ -2,6 +2,13 @@
 
 ## [1.16.0] - 2026-08-29
 Local fork. Not submitted upstream.
+### Changed
+- Renamed to "Count Pages (fork)" so that the fork is identifiable in Preferences ->
+  Plugins and on the toolbar button, and so that calibre's plugin updater (which matches
+  the MobileRead index by plugin name) does not offer upstream releases as updates.
+  Settings are unaffected: they are stored under the literal path 'plugins/Count Pages'.
+  The InterfaceAction name is deliberately left as 'Count Pages' so that toolbar layout,
+  keyboard shortcuts and other plugins calling gui.iactions['Count Pages'] keep working.
 ### Security
 - The English Punkt sentence model is now loaded from `nltk_lite/english.json` instead of
   `nltk_lite/english.pickle`. Analysing a book no longer runs `pickle.loads()`, so a tampered

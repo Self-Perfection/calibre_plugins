@@ -16,10 +16,17 @@ class ActionCountPages(InterfaceActionBase):
     The reason for having two classes is that it allows the command line
     calibre utilities to run without needing to load the GUI libraries.
     '''
-    name                    = 'Count Pages'
-    description             = 'Count number of pages/words in an ePub/Mobi to store in custom columns'
+    # NB: calibre's plugin updater matches installed plugins against the
+    # MobileRead index by this name. Keeping it distinct from the upstream
+    # 'Count Pages' is what stops upstream releases being offered as updates
+    # to this fork. It does not move the settings: those are stored under the
+    # literal path 'plugins/Count Pages' in config.py, which is unchanged.
+    name                    = 'Count Pages (fork)'
+    description             = ('Count number of pages/words in an ePub/Mobi to store in custom '
+                               'columns. Local fork of Grant Drake\'s Count Pages, with security '
+                               'and non-English language fixes. Not updated from upstream.')
     supported_platforms     = ['windows', 'osx', 'linux']
-    author                  = 'Grant Drake'
+    author                  = 'Grant Drake (locally forked)'
     version                 = (1, 16, 0)
     minimum_calibre_version = (3, 48, 0)
 
